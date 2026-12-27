@@ -4,7 +4,8 @@ Emos 官方 API 客户端
 
 依据官方 API 文档实现（https://www.postman.com/somebyteorg/emos/overview）：
 
-* 在线识别：``/api/video/tree``、``/api/video/search``、``/api/video/getVideoId``
+* 在线识别：``/api/upload/video/recognize``、``/api/video/tree``、
+  ``/api/video/search``、``/api/video/getVideoId``
 * 上传播放：``/api/upload/getUploadToken`` → ``/api/upload/multipart/{file_id}/presign``
   → ``/api/upload/multipart/{file_id}/complete`` → ``/api/upload/video/save``
 * 内部入库：``/api/upload/video/saveInternal``
@@ -298,6 +299,25 @@ class EmosClient:
         data = self._json("GET", "/api/user/base")
         return data if isinstance(data, dict) else {}
 
+    def recognize_video(
+        self,
+        file_name: str,
+        provider: str = "binary",
+    ) -> Dict[str, Any]:
+        """通过完整文件名识别视频目标
+
+        官方接口直接返回识别到的 ``item_type`` / ``item_id``：电视剧返回
+        具体集 ``ve``，电影返回 ``vl``。识别失败时 Emos 返回 HTTP 422。
+        """
+        params = self._clean_params(
+            {
+                "file_name": os.path.basename(str(file_name or "")),
+                "provider": provider,
+            }
+        )
+        data = self._json("GET", "/api/upload/video/recognize", params=params)
+        return data if isinstance(data, dict) else {}
+
     def get_video_tree(
         self,
         video_type: Optional[str] = None,
@@ -332,16 +352,42 @@ class EmosClient:
         title: Optional[str] = None,
         todb_id: Optional[Any] = None,
         tmdb_id: Optional[Any] = None,
+        video_id: Optional[Any] = None,
         page: Optional[int] = None,
         page_size: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """搜索视频列表"""
+        payload = self.search_videos_page(
+            video_type=video_type,
+            title=title,
+            todb_id=todb_id,
+            tmdb_id=tmdb_id,
+            video_id=video_id,
+            page=page,
+            page_size=page_size,
+        )
+        return [
+            item for item in (payload.get("items") or []) if isinstance(item, dict)
+        ]
+
+    def search_videos_page(
+        self,
+        video_type: Optional[str] = None,
+        title: Optional[str] = None,
+        todb_id: Optional[Any] = None,
+        tmdb_id: Optional[Any] = None,
+        video_id: Optional[Any] = None,
+        page: Optional[int] = None,
+        page_size: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """搜索视频列表并保留分页信息（total / page / page_size）"""
         params = self._clean_params(
             {
                 "type": video_type,
                 "title": title,
                 "todb_id": todb_id,
                 "tmdb_id": tmdb_id,
+                "video_id": video_id,
                 "with_media": 1,
                 "page": page,
                 "page_size": page_size,
@@ -349,13 +395,18 @@ class EmosClient:
         )
         data = self._json("GET", "/api/video/search", params=params)
         if isinstance(data, list):
-            return data
+            return {"items": data, "total": len(data)}
         if isinstance(data, dict):
+            payload = dict(data)
             for key in ("data", "items", "list", "results"):
                 value = data.get(key)
                 if isinstance(value, list):
-                    return value
-        return []
+                    payload["items"] = value
+                    break
+            if not isinstance(payload.get("items"), list):
+                payload["items"] = []
+            return payload
+        return {"items": [], "total": 0}
 
     def get_video_id(
         self,

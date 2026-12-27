@@ -486,6 +486,7 @@ class VideoFileHandler:
         year: Optional[int] = None,
         worker_id: int = 0,
         alt_titles: Optional[List[str]] = None,
+        tmdb_id: Optional[Any] = None,
     ) -> Optional[Dict[str, Any]]:
         """TMDB ID 识别失败或未命中时，按标题在 Emos 里搜索兜底定位目标
 
@@ -543,11 +544,17 @@ class VideoFileHandler:
                     media_type,
                     year=year,
                     title=variant,
+                    tmdb_id=tmdb_id,
                 )
                 if not match and episode is not None:
                     try:
                         match = service.resolve_episode_from_candidates(
-                            candidates, season, episode, media_type, title=variant
+                            candidates,
+                            season,
+                            episode,
+                            media_type,
+                            title=variant,
+                            tmdb_id=tmdb_id,
                         )
                     except Exception as exc:
                         self.logger.debug("按候选定位剧集失败(%s): %s", variant, exc)
@@ -1408,6 +1415,7 @@ class VideoFileHandler:
                             metadata.get("title"),
                             metadata.get("show_name"),
                         ],
+                        tmdb_id=tmdb_id,
                     )
 
                 if match and match.get("item_id"):

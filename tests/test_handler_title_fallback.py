@@ -58,12 +58,19 @@ class _FakeService:
         return []
 
     def pick_target(
-        self, candidates, season, episode, media_type, year=None, title=None
+        self,
+        candidates,
+        season,
+        episode,
+        media_type,
+        year=None,
+        title=None,
+        tmdb_id=None,
     ):
         return {"item_type": "ve", "item_id": "99", "label": "狂王 S2 E2"}
 
     def resolve_episode_from_candidates(
-        self, candidates, season, episode, media_type, title=None
+        self, candidates, season, episode, media_type, title=None, tmdb_id=None
     ):
         return None
 
@@ -74,7 +81,9 @@ class _AlternateTitleService(_FakeService):
     def search_targets(self, video_type=None, title=None, todb_id=None):
         self.searched.append(title)
         if title == "VIVANT":
-            return [{"title": "VIVANT", "item_id": "1", "item_type": "vl", "seasons": []}]
+            return [
+                {"title": "VIVANT", "item_id": "1", "item_type": "vl", "seasons": []}
+            ]
         return []
 
 
@@ -91,7 +100,16 @@ class _WrongMatchService:
             }
         ]
 
-    def pick_target(self, candidates, season, episode, media_type, year=None, title=None):
+    def pick_target(
+        self,
+        candidates,
+        season,
+        episode,
+        media_type,
+        year=None,
+        title=None,
+        tmdb_id=None,
+    ):
         return {
             "item_type": "ve",
             "item_id": "ve-ang-7",
@@ -117,7 +135,16 @@ class _WrongButClaimedMatchService:
             }
         ]
 
-    def pick_target(self, candidates, season, episode, media_type, year=None, title=None):
+    def pick_target(
+        self,
+        candidates,
+        season,
+        episode,
+        media_type,
+        year=None,
+        title=None,
+        tmdb_id=None,
+    ):
         return {
             "item_type": "ve",
             "item_id": "ve-wrong",
@@ -216,7 +243,15 @@ class TestTitleSearchFallback(_TempDbMixin, unittest.TestCase):
         captured = {}
 
         def fake_search(
-            self, title, media_type, season, episode, year=None, worker_id=0, alt_titles=None
+            self,
+            title,
+            media_type,
+            season,
+            episode,
+            year=None,
+            worker_id=0,
+            alt_titles=None,
+            tmdb_id=None,
         ):
             captured["title"] = title
             captured["alt_titles"] = list(alt_titles or [])
@@ -311,7 +346,15 @@ class TestTitleSearchFallback(_TempDbMixin, unittest.TestCase):
         searched = []
 
         def fake_search(
-            self, title, media_type, season, episode, year=None, worker_id=0, alt_titles=None
+            self,
+            title,
+            media_type,
+            season,
+            episode,
+            year=None,
+            worker_id=0,
+            alt_titles=None,
+            tmdb_id=None,
         ):
             searched.append((title, media_type, season, episode, year))
             return {"item_type": "ve", "item_id": "99", "label": "狂王 S2 E2"}
@@ -347,7 +390,15 @@ class TestTitleSearchFallback(_TempDbMixin, unittest.TestCase):
         self.handler.emos_client = _RaisingEmosClient()
 
         def fake_search(
-            self, title, media_type, season, episode, year=None, worker_id=0, alt_titles=None
+            self,
+            title,
+            media_type,
+            season,
+            episode,
+            year=None,
+            worker_id=0,
+            alt_titles=None,
+            tmdb_id=None,
         ):
             return {"item_type": "ve", "item_id": "77", "label": "狂王 S2 E2"}
 
@@ -414,7 +465,15 @@ class TestMovieMediaTypeFallback(_TempDbMixin, unittest.TestCase):
         searched = []
 
         def fake_search(
-            self, title, media_type, season, episode, year=None, worker_id=0, alt_titles=None
+            self,
+            title,
+            media_type,
+            season,
+            episode,
+            year=None,
+            worker_id=0,
+            alt_titles=None,
+            tmdb_id=None,
         ):
             searched.append((title, media_type, season, episode))
             return {"item_type": "vl", "item_id": "vl-1", "label": "梁祝"}

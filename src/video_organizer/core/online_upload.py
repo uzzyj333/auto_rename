@@ -5,8 +5,9 @@
 
 1. 浏览/扫描服务器上配置的视频根目录
 2. ffprobe 校验视频文件并提取基础信息
-3. 在线识别：解析文件名（Renamer + TMDB）→ ``/api/video/getVideoId`` 定位 item_type / item_id，
-   失败时用标题调用 ``/api/video/tree`` 搜索候选，交由前端人工选择
+3. 在线识别：优先调用 ``/api/upload/video/recognize`` 按文件名定位目标；失败时
+   再用 Renamer + TMDB / ``/api/video/getVideoId`` 兜底，并可用标题调用
+   ``/api/video/tree`` 搜索候选，交由前端人工选择
 4. 调用 ``/api/upload/getUploadToken`` → 分片/直传 → ``/api/upload/video/save`` 完成上传
 
 任务在后台线程池中执行，状态保存在内存中，供 Web 轮询。
@@ -843,13 +844,39 @@ class OnlineUploadService:
             title_guard_error = ""
             try:
                 client = self.get_client()
+                recognize_video = getattr(client, "recognize_video", None)
+                if not is_subtitle and callable(recognize_video):
+                    try:
+                        recognized = recognize_video(path.name, provider="binary")
+                    except EmosApiError as exc:
+                        logger.debug("Emos 文件名识别未命中: %s", exc)
+                        recognized = {}
+                    except Exception as exc:
+                        logger.debug("Emos 文件名识别失败: %s", exc)
+                        recognized = {}
+                    match = self._match_from_recognized_video(recognized)
+                    if match:
+                        reason = _filename_title_guard_reason(match, path.name)
+                        if not reason:
+                            reason = self._recognized_tmdb_guard_reason(
+                                client, recognized, match, tmdb_id
+                            )
+                        if reason:
+                            title_guard_error = reason
+                            logger.warning(
+                                "跳过文件名识别目标: 文件=%s 目标=%r 原因=%s",
+                                path.name,
+                                match.get("video_title") or match.get("label"),
+                                reason,
+                            )
+                            match = None
                 expected_titles = [
                     title,
                     metadata.get("show_name"),
                     metadata.get("original_show_name"),
                     *search_titles,
                 ]
-                if tmdb_id:
+                if not match and tmdb_id:
                     tmdb_type = "movie" if media_type == "movie" else "tv"
                     payload = client.get_video_id(
                         tmdb_id,
@@ -1046,6 +1073,106 @@ class OnlineUploadService:
             for future in futures:
                 future.result()
         return {"success": True, "count": len(results), "results": results}
+
+    @staticmethod
+    def _match_from_recognized_video(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """把 ``/api/upload/video/recognize`` 的响应转换成上传目标"""
+        if not isinstance(payload, dict):
+            return None
+        item_id = payload.get("item_id")
+        if item_id in (None, ""):
+            return None
+
+        item_type = str(payload.get("item_type") or "").strip().lower()
+        video_type = str(payload.get("video_type") or "").strip().lower()
+        video_title = str(
+            payload.get("video_title") or payload.get("title") or ""
+        ).strip()
+        season_number = _to_int(payload.get("video_season_number"))
+        episode_number = _to_int(payload.get("video_episode_number"))
+        episode_title = str(payload.get("video_episode_title") or "").strip()
+
+        if item_type == "ve" or episode_number is not None:
+            return {
+                "item_type": item_type or "ve",
+                "item_id": str(item_id),
+                "label": episode_title or video_title,
+                "kind": "episode",
+                "season_number": season_number,
+                "episode_number": episode_number,
+                "title_matched": True,
+                "video_title": video_title,
+            }
+
+        # 电视剧必须落到具体某一集；作品级 vl 不能作为上传目标。
+        if video_type == "tv" and item_type != "ve":
+            return None
+
+        return {
+            "item_type": item_type or "vl",
+            "item_id": str(item_id),
+            "label": video_title,
+            "kind": "movie" if video_type == "movie" else "video",
+            "title_matched": True,
+            "video_title": video_title,
+        }
+
+    @staticmethod
+    def _recognized_tmdb_guard_reason(
+        client: EmosClient,
+        recognized: Dict[str, Any],
+        match: Dict[str, Any],
+        expected_tmdb_id: Any,
+    ) -> str:
+        """用 TMDB ID 校验新识别接口的目标，拦截完全同名的动漫 / 电视剧误配"""
+        expected = str(expected_tmdb_id or "").strip()
+        video_id = (recognized or {}).get("video_id")
+        if not expected or video_id in (None, ""):
+            return ""
+
+        items: List[Dict[str, Any]] = []
+        try:
+            page_method = getattr(client, "search_videos_page", None)
+            list_method = getattr(client, "search_videos", None)
+            if callable(page_method):
+                payload = page_method(
+                    video_id=video_id, page=1, page_size=10
+                )
+                items = [
+                    item
+                    for item in (payload.get("items") or [])
+                    if isinstance(item, dict)
+                ]
+            elif callable(list_method):
+                items = [
+                    item
+                    for item in (
+                        list_method(video_id=video_id, page=1, page_size=10) or []
+                    )
+                    if isinstance(item, dict)
+                ]
+        except Exception as exc:
+            logger.debug("校验 Emos 识别目标 TMDB ID 失败: %s", exc)
+            return ""
+
+        found = {
+            str(item.get("tmdb_id") or "").strip()
+            for item in items
+            if item.get("tmdb_id") not in (None, "")
+        }
+        found.discard("")
+        if found and expected not in found:
+            label = (
+                match.get("video_title")
+                or match.get("label")
+                or recognized.get("video_title")
+                or video_id
+            )
+            return (
+                f"Emos 文件名识别目标「{label}」的 TMDB ID 为 {sorted(found)}，"
+                f"与文件匹配的 TMDB ID {expected} 不一致，请手动选择目标"
+            )
+        return ""
 
     @staticmethod
     def _pick_match(
@@ -1290,13 +1417,46 @@ class OnlineUploadService:
         media_type: str,
         year: Optional[int] = None,
         title: Optional[str] = None,
+        tmdb_id: Optional[Any] = None,
     ) -> Optional[Dict[str, Any]]:
         """从目录树候选中挑选目标（没有 TMDB ID 时使用）
 
         去掉类型过滤兜底搜索时可能一次返回多个作品，这里优先在标题相关的
         候选里定位季/集，避免把别的剧的同名集号当成目标。
         """
-        ordered = list(candidates or [])
+        ordered: List[Dict[str, Any]] = []
+        seen_ids = set()
+        for video in candidates or []:
+            if not isinstance(video, dict):
+                continue
+            item_id = str(video.get("item_id") or "")
+            if item_id and item_id in seen_ids:
+                continue
+            if item_id:
+                seen_ids.add(item_id)
+            ordered.append(video)
+        if media_type in {"movie", "tv"}:
+            filtered: List[Dict[str, Any]] = []
+            for video in ordered:
+                raw_type = str(video.get("video_type") or "").strip().lower()
+                is_movie = any(key in raw_type for key in ("movie", "film", "电影"))
+                is_tv = any(key in raw_type for key in ("tv", "series", "电视剧"))
+                if media_type == "movie" and is_tv and not is_movie:
+                    continue
+                if media_type == "tv" and is_movie and not is_tv:
+                    continue
+                filtered.append(video)
+            if filtered:
+                ordered = filtered
+        expected_tmdb = str(tmdb_id or "").strip()
+        if expected_tmdb:
+            tmdb_matched = [
+                video
+                for video in ordered
+                if str(video.get("tmdb_id") or "").strip() == expected_tmdb
+            ]
+            if tmdb_matched:
+                ordered = tmdb_matched
         has_year_match = year is not None and any(
             _video_matches_year(video, year) for video in ordered
         )
@@ -1329,6 +1489,36 @@ class OnlineUploadService:
                 )
                 return None
             ordered = matched
+            if len(ordered) > 1:
+                item_ids = {
+                    str(video.get("item_id") or "")
+                    for video in ordered
+                    if video.get("item_id") not in (None, "")
+                }
+                if len(item_ids) > 1:
+                    if year is not None:
+                        year_matched = [
+                            video
+                            for video in ordered
+                            if _video_matches_year(video, year)
+                        ]
+                        year_ids = {
+                            str(video.get("item_id") or "")
+                            for video in year_matched
+                            if video.get("item_id") not in (None, "")
+                        }
+                        if len(year_ids) == 1:
+                            ordered = year_matched
+                            item_ids = year_ids
+                    if len(item_ids) > 1:
+                        logger.info(
+                            "Emos 存在多个同名候选，无法自动区分作品: %s",
+                            [
+                                (video.get("title"), video.get("item_id"))
+                                for video in ordered[:8]
+                            ],
+                        )
+                        return None
         for video in ordered:
             if not isinstance(video, dict):
                 continue
@@ -1404,10 +1594,17 @@ class OnlineUploadService:
         media_type: str = "",
         year: Optional[int] = None,
         title: Optional[str] = None,
+        tmdb_id: Optional[Any] = None,
     ) -> Optional[Dict[str, Any]]:
         """公开的目标选择入口（在线识别与 Telegram 修正共用）"""
         return self._pick_from_candidates(
-            candidates, season, episode, media_type, year=year, title=title
+            candidates,
+            season,
+            episode,
+            media_type,
+            year=year,
+            title=title,
+            tmdb_id=tmdb_id,
         )
 
     def resolve_episode_from_candidates(
@@ -1417,6 +1614,7 @@ class OnlineUploadService:
         episode: Optional[int],
         media_type: str = "",
         title: Optional[str] = None,
+        tmdb_id: Optional[Any] = None,
     ) -> Optional[Dict[str, Any]]:
         """按搜索结果候选的剧集 id 拉完整目录树，定位具体某一集
 
@@ -1427,6 +1625,16 @@ class OnlineUploadService:
         if episode is None:
             return None
         ordered = list(candidates or [])
+        expected_tmdb = str(tmdb_id or "").strip()
+        if expected_tmdb:
+            tmdb_matched = [
+                video
+                for video in ordered
+                if isinstance(video, dict)
+                and str(video.get("tmdb_id") or "").strip() == expected_tmdb
+            ]
+            if tmdb_matched:
+                ordered = tmdb_matched
         if title:
             matched = [
                 video
@@ -1476,9 +1684,15 @@ class OnlineUploadService:
             logger.debug("带 video_type=%s 搜索无结果，去掉类型重试: %s", video_type, title)
             tree = client.get_video_tree(title=title, todb_id=todb_id)
         results: List[Dict[str, Any]] = []
+        seen_ids = set()
         for item in tree:
             if not isinstance(item, dict):
                 continue
+            item_id = str(item.get("item_id") or "")
+            if item_id and item_id in seen_ids:
+                continue
+            if item_id:
+                seen_ids.add(item_id)
             results.append(
                 {
                     "title": item.get("title") or "",
@@ -1493,8 +1707,109 @@ class OnlineUploadService:
                     "seasons": self._shape_seasons(item.get("seasons")),
                 }
             )
+        self._merge_search_video_results(
+            client,
+            results,
+            video_type=video_type,
+            title=title,
+            todb_id=todb_id,
+        )
         self._fill_missing_seasons(client, results)
         return results
+
+    @staticmethod
+    def _merge_search_video_results(
+        client: EmosClient,
+        results: List[Dict[str, Any]],
+        video_type: Optional[str],
+        title: Optional[str],
+        todb_id: Optional[Any],
+        page_size: int = 50,
+        max_results: int = 200,
+    ) -> None:
+        """把 ``/api/video/search`` 的分页候选合并进目录树结果
+
+        ``/api/video/tree`` 在部分剧集上只返回少量结果；带 total / page 的
+        搜索接口更完整，用来补齐 Telegram 与网页端的作品候选。
+        """
+        page_method = getattr(client, "search_videos_page", None)
+        list_method = getattr(client, "search_videos", None)
+        if not callable(page_method) and not callable(list_method):
+            return
+
+        seen_ids = {
+            str(item.get("item_id") or "")
+            for item in results
+            if item.get("item_id") not in (None, "")
+        }
+        page = 1
+        while len(results) < max_results and page <= 20:
+            try:
+                if callable(page_method):
+                    payload = page_method(
+                        video_type=video_type,
+                        title=title,
+                        todb_id=todb_id,
+                        page=page,
+                        page_size=page_size,
+                    )
+                    items = [
+                        item
+                        for item in (payload.get("items") or [])
+                        if isinstance(item, dict)
+                    ]
+                    total = _to_int(payload.get("total"))
+                else:
+                    items = [
+                        item
+                        for item in (
+                            list_method(
+                                video_type=video_type,
+                                title=title,
+                                todb_id=todb_id,
+                                page=page,
+                                page_size=page_size,
+                            )
+                            or []
+                        )
+                        if isinstance(item, dict)
+                    ]
+                    total = None
+            except Exception as exc:
+                logger.debug("合并 Emos 搜索分页结果失败(page=%s): %s", page, exc)
+                break
+            if not items:
+                break
+
+            added = 0
+            for item in items:
+                item_id = str(item.get("video_id") or item.get("item_id") or "")
+                if item_id and item_id in seen_ids:
+                    continue
+                if item_id:
+                    seen_ids.add(item_id)
+                results.append(
+                    {
+                        "title": item.get("video_title") or item.get("title") or "",
+                        "video_type": item.get("video_type") or "",
+                        "item_type": item.get("item_type") or "vl",
+                        "item_id": item_id,
+                        "tmdb_id": item.get("tmdb_id"),
+                        "todb_id": item.get("todb_id"),
+                        "date_air": item.get("date_air") or "",
+                        "has_media": bool(item.get("has_media")),
+                        "kind": "video",
+                        "seasons": [],
+                    }
+                )
+                added += 1
+
+            target_total = min(total or max_results, max_results)
+            if len(results) >= target_total or added == 0:
+                break
+            if total is None and len(items) < page_size:
+                break
+            page += 1
 
     @staticmethod
     def _shape_seasons(raw_seasons: Any) -> List[Dict[str, Any]]:
@@ -1510,6 +1825,8 @@ class OnlineUploadService:
                     "date_air": _pick_date(season),
                     "item_type": season.get("item_type") or "vs",
                     "item_id": str(season.get("item_id") or ""),
+                    "episodes_count": season.get("episodes_count")
+                    or len(season.get("episodes") or []),
                     "episodes": [
                         {
                             "episode_number": episode.get("episode_number"),

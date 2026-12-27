@@ -51,6 +51,8 @@ _MAX_BROWSE_TOKENS = 500      # 最多记住多少个「浏览/上传」路径�
 _BROWSE_PAGE_SIZE = 20        # 目录浏览每页显示的条目数
 _MAX_FLOW_TOKENS = 300        # 最多记住多少个「搜索 → 选季 → 选集」会话令牌
 _LOCAL_TARGET_TTL = 1800      # 本地文件「指定剧上传」等待输入剧名的时长（秒）
+_SEARCH_RESULTS_PER_PAGE = 8  # 搜索结果每页按钮数
+_EPISODES_PER_PAGE = 48       # 选集每页按钮数（避免超过 Telegram 内联键盘上限）
 
 _WEBDAV_SORT_FIELDS = {
     "name": "名称",
@@ -4025,9 +4027,14 @@ class TelegramBotService:
     def _load_season_episodes(
         self, video: Dict[str, Any], season: Dict[str, Any]
     ) -> List[Dict[str, Any]]:
-        """取某季的集列表；搜索结果没带集号时拉完整目录树补齐"""
+        """取某季的完整集列表，合并目录树与官方集接口
+
+        目录树可能只返回前 100 集；官方集接口才是完整列表。两边按季 / 集号
+        合并，接口字段覆盖目录树，避免多集数条目缺集。
+        """
         season_id = str(season.get("item_id") or "")
         season_number = season.get("season_number")
+        tree_episodes: List[Dict[str, Any]] = []
         for item in self._fetch_tree(video):
             for candidate in item.get("seasons") or []:
                 if not isinstance(candidate, dict):
@@ -4039,14 +4046,48 @@ class TelegramBotService:
                     and int(candidate.get("season_number")) == int(season_number)
                 )
                 if same_id or same_number:
-                    episodes = [
-                        episode
+                    tree_episodes = [
+                        {
+                            **episode,
+                            "season_number": candidate.get("season_number"),
+                        }
                         for episode in (candidate.get("episodes") or [])
                         if isinstance(episode, dict)
                     ]
-                    if episodes:
-                        return episodes
-        return self._load_episodes_via_api(video, season_number)
+                    break
+            if tree_episodes:
+                break
+        api_episodes = self._load_episodes_via_api(video, season_number)
+        return self._merge_episode_lists(tree_episodes, api_episodes)
+
+    @staticmethod
+    def _merge_episode_lists(*groups: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """按季 / 集号合并多份集列表，后传入的数据覆盖先传入的数据"""
+        merged: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        for episodes in groups:
+            for episode in episodes or []:
+                if not isinstance(episode, dict):
+                    continue
+                season_number = episode.get("season_number")
+                episode_number = episode.get("episode_number")
+                if episode_number not in (None, ""):
+                    key = (str(season_number), str(episode_number))
+                else:
+                    key = ("", str(episode.get("item_id") or ""))
+                current = merged.get(key)
+                if current is None:
+                    merged[key] = dict(episode)
+                else:
+                    current.update(episode)
+
+        def sort_key(episode: Dict[str, Any]) -> Tuple[int, str]:
+            try:
+                number = int(episode.get("episode_number"))
+            except (TypeError, ValueError):
+                number = 10**9
+            return number, str(episode.get("item_id") or "")
+
+        return sorted(merged.values(), key=sort_key)
 
     def _load_episodes_via_api(
         self, video: Dict[str, Any], season_number: Optional[Any]
@@ -4138,17 +4179,31 @@ class TelegramBotService:
         note: str = "",
         media_type: Optional[str] = None,
         year: Optional[int] = None,
+        page: int = 0,
     ) -> None:
         """列出搜索结果按钮，供用户点选作品"""
         title = str(title or "").strip()
         media_type = str(media_type or "").strip().lower() or None
         type_label = self._media_type_label(media_type)
         type_scope = f"（{type_label}）" if type_label else ""
+        candidates = [item for item in (candidates or []) if isinstance(item, dict)]
+        total = len(candidates)
+        total_pages = max(
+            1, (total + _SEARCH_RESULTS_PER_PAGE - 1) // _SEARCH_RESULTS_PER_PAGE
+        )
+        try:
+            page = int(page)
+        except (TypeError, ValueError):
+            page = 0
+        page = max(0, min(page, total_pages - 1))
+        start = page * _SEARCH_RESULTS_PER_PAGE
+        page_candidates = candidates[start : start + _SEARCH_RESULTS_PER_PAGE]
         switch_token = self._flow_token(
             {
                 "context": dict(context or {}),
                 "title": title,
                 "year": year,
+                "page": page,
             }
         )
         switch_row = [
@@ -4182,9 +4237,7 @@ class TelegramBotService:
             )
             return
         rows: List[List[Dict[str, str]]] = []
-        for video in candidates[:8]:
-            if not isinstance(video, dict):
-                continue
+        for video in page_candidates:
             token = self._flow_token(
                 {
                     "context": dict(context or {}),
@@ -4193,6 +4246,7 @@ class TelegramBotService:
                     "title": title or str(video.get("title") or ""),
                     "media_type": media_type,
                     "year": year,
+                    "page": page,
                 }
             )
             rows.append(
@@ -4203,10 +4257,52 @@ class TelegramBotService:
                     }
                 ]
             )
+        if total_pages > 1:
+            nav: List[Dict[str, str]] = []
+            if page > 0:
+                prev_token = self._flow_token(
+                    {
+                        "context": dict(context or {}),
+                        "candidates": candidates,
+                        "title": title,
+                        "media_type": media_type,
+                        "year": year,
+                        "page": page - 1,
+                    }
+                )
+                nav.append(
+                    {
+                        "text": "⬅️ 上一页",
+                        "callback_data": f"fx:search:{prev_token}",
+                    }
+                )
+            nav.append(
+                {"text": f"{page + 1}/{total_pages}", "callback_data": "fx:noop"}
+            )
+            if page < total_pages - 1:
+                next_token = self._flow_token(
+                    {
+                        "context": dict(context or {}),
+                        "candidates": candidates,
+                        "title": title,
+                        "media_type": media_type,
+                        "year": year,
+                        "page": page + 1,
+                    }
+                )
+                nav.append(
+                    {
+                        "text": "下一页 ➡️",
+                        "callback_data": f"fx:search:{next_token}",
+                    }
+                )
+            rows.append(nav)
         rows.append(switch_row)
         rows.append([{"text": "✖️ 取消", "callback_data": "fx:cancel"}])
         text = (
-            f"🔍 搜索「{title}」{type_scope}找到 {len(candidates)} 个结果，"
+            f"🔍 搜索「{title}」{type_scope}找到 {total} 个结果"
+            + (f"（第 {page + 1}/{total_pages} 页）" if total_pages > 1 else "")
+            + "，"
             "请点选作品："
         )
         if note:
@@ -4226,6 +4322,7 @@ class TelegramBotService:
         title = str(payload.get("title") or video.get("title") or "")
         media_type = str(payload.get("media_type") or "").strip().lower()
         year = payload.get("year")
+        page = payload.get("page") or 0
         if not media_type:
             raw_type = str(video.get("video_type") or "").strip().lower()
             if "movie" in raw_type or "电影" in raw_type:
@@ -4270,6 +4367,7 @@ class TelegramBotService:
                         "title": title,
                         "media_type": media_type,
                         "year": year,
+                        "page": page,
                     }
                 )
                 self._send_keyboard(
@@ -4301,9 +4399,14 @@ class TelegramBotService:
         for season in seasons:
             number = season.get("season_number")
             episodes = [e for e in (season.get("episodes") or []) if isinstance(e, dict)]
+            try:
+                advertised_count = int(season.get("episodes_count") or 0)
+            except (TypeError, ValueError):
+                advertised_count = 0
+            episode_count = max(len(episodes), advertised_count)
             label = f"S{int(number):02d}" if number is not None else "未标注季"
-            if episodes:
-                label += f"（{len(episodes)} 集）"
+            if episode_count:
+                label += f"（{episode_count} 集）"
             token = self._flow_token(
                 {
                     "context": context,
@@ -4313,6 +4416,7 @@ class TelegramBotService:
                     "title": title,
                     "media_type": media_type,
                     "year": year,
+                    "page": page,
                 }
             )
             rows.append([{"text": label, "callback_data": f"fx:season:{token}"}])
@@ -4323,6 +4427,7 @@ class TelegramBotService:
                 "title": title,
                 "media_type": media_type,
                 "year": year,
+                "page": page,
             }
         )
         rows.append([{"text": "↩️ 返回搜索结果", "callback_data": f"fx:search:{back_token}"}])
@@ -4345,12 +4450,26 @@ class TelegramBotService:
         title = str(payload.get("title") or video.get("title") or "")
         media_type = str(payload.get("media_type") or "").strip().lower()
         year = payload.get("year")
-        episodes = [e for e in (season.get("episodes") or []) if isinstance(e, dict)]
-        if not episodes:
-            episodes = self._load_season_episodes(video, season)
+        search_page = payload.get("page") or 0
+        season_episodes = [
+            e for e in (season.get("episodes") or []) if isinstance(e, dict)
+        ]
+        # 即使搜索结果 / 目录树带了集，也要和官方集接口合并：目录树可能截断。
+        episodes = self._load_season_episodes(video, season) or season_episodes
+        total_episodes = len(episodes)
+        total_pages = max(
+            1, (total_episodes + _EPISODES_PER_PAGE - 1) // _EPISODES_PER_PAGE
+        )
+        try:
+            episode_page = int(payload.get("episode_page") or 0)
+        except (TypeError, ValueError):
+            episode_page = 0
+        episode_page = max(0, min(episode_page, total_pages - 1))
+        start = episode_page * _EPISODES_PER_PAGE
+        page_episodes = episodes[start : start + _EPISODES_PER_PAGE]
         rows: List[List[Dict[str, str]]] = []
         row: List[Dict[str, str]] = []
-        for episode in episodes:
+        for episode in page_episodes:
             number = episode.get("episode_number")
             label = f"E{int(number):02d}" if number is not None else "未标注集"
             episode_title = str(episode.get("episode_title") or "").strip()
@@ -4366,6 +4485,8 @@ class TelegramBotService:
                     "title": title,
                     "media_type": media_type,
                     "year": year,
+                    "page": search_page,
+                    "episode_page": episode_page,
                 }
             )
             row.append({"text": label, "callback_data": f"fx:ep:{token}"})
@@ -4374,6 +4495,55 @@ class TelegramBotService:
                 row = []
         if row:
             rows.append(row)
+        if total_pages > 1:
+            nav: List[Dict[str, str]] = []
+            if episode_page > 0:
+                prev_token = self._flow_token(
+                    {
+                        "context": context,
+                        "video": video,
+                        "season": season,
+                        "candidates": candidates,
+                        "title": title,
+                        "media_type": media_type,
+                        "year": year,
+                        "page": search_page,
+                        "episode_page": episode_page - 1,
+                    }
+                )
+                nav.append(
+                    {
+                        "text": "⬅️ 上一页",
+                        "callback_data": f"fx:season:{prev_token}",
+                    }
+                )
+            nav.append(
+                {
+                    "text": f"{episode_page + 1}/{total_pages}",
+                    "callback_data": "fx:noop",
+                }
+            )
+            if episode_page < total_pages - 1:
+                next_token = self._flow_token(
+                    {
+                        "context": context,
+                        "video": video,
+                        "season": season,
+                        "candidates": candidates,
+                        "title": title,
+                        "media_type": media_type,
+                        "year": year,
+                        "page": search_page,
+                        "episode_page": episode_page + 1,
+                    }
+                )
+                nav.append(
+                    {
+                        "text": "下一页 ➡️",
+                        "callback_data": f"fx:season:{next_token}",
+                    }
+                )
+            rows.append(nav)
         if season.get("item_id"):
             all_token = self._flow_token(
                 {
@@ -4384,6 +4554,7 @@ class TelegramBotService:
                     "title": title,
                     "media_type": media_type,
                     "year": year,
+                    "page": search_page,
                 }
             )
             rows.append([{"text": "📦 上传整季", "callback_data": f"fx:season_all:{all_token}"}])
@@ -4395,6 +4566,7 @@ class TelegramBotService:
                 "title": title,
                 "media_type": media_type,
                 "year": year,
+                "page": search_page,
             }
         )
         rows.append([{"text": "↩️ 返回季列表", "callback_data": f"fx:work:{back_token}"}])
@@ -4402,9 +4574,14 @@ class TelegramBotService:
             rows.append([{"text": "（该季没有可上传的集）", "callback_data": "up:noop"}])
         number = season.get("season_number")
         head = f"S{int(number):02d}" if number is not None else "该季"
+        page_note = (
+            f"（第 {episode_page + 1}/{total_pages} 页）"
+            if total_pages > 1
+            else ""
+        )
         self._send_keyboard(
             chat_id,
-            f"{title} {head} 请选择要上传的集：",
+            f"{title} {head} 共 {total_episodes} 集{page_note}，请选择要上传的集：",
             rows,
             edit_message_id,
             context=context,
@@ -4544,6 +4721,8 @@ class TelegramBotService:
         self, chat_id: str, action: str, token: str, message_id: Optional[int]
     ) -> None:
         """处理「搜索 → 选作品 → 选季 → 选集」流程里的按钮"""
+        if action == "noop":
+            return
         if action == "cancel":
             self._send_keyboard(chat_id, "已取消。", [], message_id)
             return
@@ -4571,6 +4750,7 @@ class TelegramBotService:
                 message_id,
                 media_type=payload.get("media_type"),
                 year=payload.get("year"),
+                page=payload.get("page") or 0,
             )
             return
         if action == "work":
