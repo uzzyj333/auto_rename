@@ -121,6 +121,94 @@ class TestQBittorrentDelete(unittest.TestCase):
         self.assertEqual(delete_calls[0][1]["hashes"], "h1")
         self.assertEqual(delete_calls[0][1]["deleteFiles"], "true")
 
+    def test_remove_download_waits_for_every_episode(self):
+        """五分集种子只完成 1-3、5 时，不能把第 4 集连同种子一起删掉。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = {
+                episode: Path(tmp) / f"Show S01E{episode:02d}.mkv"
+                for episode in range(1, 6)
+            }
+            for path in paths.values():
+                path.write_bytes(b"x")
+            torrents = [{"hash": "h1", "name": "Show", "save_path": "/downloads"}]
+            files = {
+                "h1": [{"name": path.name, "progress": 1.0} for path in paths.values()]
+            }
+            session = _FakeSession(torrents, files)
+            monitor = self._monitor(session)
+            monitor.path_mappings = {"/downloads": tmp}
+            for episode in (1, 2, 3, 5):
+                monitor._upload_completed_files.add(
+                    monitor._normalize_compare_path(str(paths[episode]))
+                )
+
+            result = monitor.remove_download(str(paths[5]))
+
+        self.assertFalse(result)
+        self.assertFalse(
+            any(url.endswith("/torrents/delete") for url, _ in session.post_calls)
+        )
+
+    def test_remove_download_keeps_qb_completed_episode_missing_on_disk(self):
+        """qB 标记第 4 集已下载但本机路径暂时不可见时，也不得跳过并删种。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = {
+                episode: Path(tmp) / f"Show S01E{episode:02d}.mkv"
+                for episode in range(1, 6)
+            }
+            # 第 4 集故意不落盘，模拟路径映射 / 编码异常导致本机看不到文件
+            for episode in (1, 2, 3, 5):
+                paths[episode].write_bytes(b"x")
+            torrents = [{"hash": "h1", "name": "Show", "save_path": "/downloads"}]
+            files = {
+                "h1": [{"name": path.name, "progress": 1.0} for path in paths.values()]
+            }
+            session = _FakeSession(torrents, files)
+            monitor = self._monitor(session)
+            monitor.path_mappings = {"/downloads": tmp}
+            for episode in (1, 2, 3, 5):
+                monitor._upload_completed_files.add(
+                    monitor._normalize_compare_path(str(paths[episode]))
+                )
+
+            result = monitor.remove_download(str(paths[5]))
+
+        self.assertFalse(result)
+        self.assertFalse(
+            any(url.endswith("/torrents/delete") for url, _ in session.post_calls)
+        )
+
+    def test_remove_download_ignores_subtitles_and_samples(self):
+        """字幕和 Sample 不参与正片上传，不应阻止整包删种。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            episode = Path(tmp) / "Show S01E01.mkv"
+            episode.write_bytes(b"x")
+            torrents = [{"hash": "h1", "name": "Show", "save_path": "/downloads"}]
+            files = {
+                "h1": [
+                    {"name": episode.name, "progress": 1.0},
+                    {"name": "Show S01E01.srt", "progress": 1.0},
+                    {"name": "Sample.mkv", "progress": 1.0},
+                ]
+            }
+            session = _FakeSession(torrents, files)
+            monitor = self._monitor(session)
+            monitor.path_mappings = {"/downloads": tmp}
+            monitor._upload_completed_files.add(
+                monitor._normalize_compare_path(str(episode))
+            )
+
+            result = monitor.remove_download(str(episode))
+
+        self.assertTrue(result)
+        delete_calls = [
+            (url, data)
+            for url, data in session.post_calls
+            if url.endswith("/torrents/delete")
+        ]
+        self.assertEqual(len(delete_calls), 1)
+        self.assertEqual(delete_calls[0][1]["deleteFiles"], "true")
+
     def test_force_remove_deletes_all_matching_torrents(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "Show S01E01.mkv"

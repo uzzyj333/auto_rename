@@ -1277,6 +1277,65 @@ class QBittorrentMonitor(DownloaderMonitor):
                 name_matches.append(torrent)
         return full_matches or name_matches
 
+    def _is_torrent_video_file(self, file_name: str) -> bool:
+        """判断种子文件是否需要等待视频上传完成
+
+        qBittorrent 的 ``supported_extensions`` 同时包含视频和字幕扩展名。
+        字幕不会单独决定种子能否删除，Sample 文件也不参与上传，因此这里只
+        统计真正的正片视频，避免字幕 / Sample 让种子永远删不掉。
+        """
+        name = decode_file_path(str(file_name or ""))
+        if not name:
+            return False
+        ext = os.path.splitext(name)[1].lower()
+        if ext not in {
+            str(item).lower() for item in (self.supported_extensions or ())
+        }:
+            return False
+        if ext in {".srt", ".ass", ".ssa", ".sub", ".vtt"}:
+            return False
+        if os.path.basename(name).lower().startswith("sample"):
+            return False
+        return True
+
+    @staticmethod
+    def _torrent_file_progress(file_info: Dict[str, Any]) -> Optional[float]:
+        """读取 qBittorrent 文件进度；旧接口没有该字段时返回 None。"""
+        try:
+            raw = file_info.get("progress")
+            return float(raw) if raw is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    def _expected_video_paths(
+        self, torrent: Dict[str, Any], files: Any
+    ) -> List[tuple[str, str]]:
+        """列出种子内「已经下载、应当完成上传」的视频
+
+        返回 ``(qB 文件名, 本机完整路径)``。不能因为本机路径暂时不可见就跳过：
+        路径映射 / URL 编码异常时，跳过会让剩下的文件误判为已处理，最终整包
+        删种，连未上传的那一集也一起删掉。
+        """
+        save_path = decode_file_path(str(torrent.get("save_path") or ""))
+        expected: List[tuple[str, str]] = []
+        for file_info in files or []:
+            if not isinstance(file_info, dict):
+                continue
+            file_name = decode_file_path(str(file_info.get("name") or ""))
+            if not self._is_torrent_video_file(file_name):
+                continue
+            progress = self._torrent_file_progress(file_info)
+            if progress is not None and progress < 1:
+                # qB 明确标记未下载完成，不阻塞整个种子清理
+                continue
+            raw_path = os.path.join(save_path, file_name) if save_path else file_name
+            full_path = self._apply_path_mapping(decode_file_path(raw_path))
+            if progress is None and not os.path.exists(full_path):
+                # 兼容不含 progress 的旧版接口：没有进度且本机不可见时按未下载处理
+                continue
+            expected.append((file_name, full_path))
+        return expected
+
     def _delete_torrents(
         self, torrents: List[Dict[str, Any]], delete_files: bool
     ) -> bool:
@@ -1382,30 +1441,20 @@ class QBittorrentMonitor(DownloaderMonitor):
             for torrent in matched:
                 torrent_hash = str(torrent.get("hash") or "")
                 all_files = self._get_torrent_files(torrent_hash)
-                save_path = decode_file_path(str(torrent.get("save_path") or ""))
-                remaining_videos = []
-
-                for f in all_files:
-                    if not isinstance(f, dict):
-                        continue
-                    f_name = str(f.get("name") or "")
-                    if not f_name.lower().endswith(self.supported_extensions):
-                        continue
-                    f_full_path = self._apply_path_mapping(
-                        os.path.join(save_path, decode_file_path(f_name))
-                    )
-                    # 文件不存在通常表示尚未下载，不能据此阻止删除已完成的种子
-                    if not os.path.exists(f_full_path):
-                        continue
-                    if self._normalize_compare_path(f_full_path) not in self._upload_completed_files:
-                        remaining_videos.append(f_name)
+                expected_videos = self._expected_video_paths(torrent, all_files)
+                remaining_videos = [
+                    f_name
+                    for f_name, f_full_path in expected_videos
+                    if self._normalize_compare_path(f_full_path)
+                    not in self._upload_completed_files
+                ]
 
                 if remaining_videos:
                     logger.info(
-                        "种子 %s 仍有 %s 个视频未处理完毕，将种子暂时保留在下载器中。剩余: %s...",
+                        "种子 %s 仍有 %s 个视频未上传完成，将种子暂时保留在下载器中。剩余: %s...",
                         torrent_hash,
                         len(remaining_videos),
-                        remaining_videos[:2],
+                        remaining_videos[:3],
                     )
                     continue
                 ready.append(torrent)
